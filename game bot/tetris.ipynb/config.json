@@ -1,0 +1,22 @@
+{
+  "board": {
+    "left": 331,
+    "top": 214,
+    "right": 625,
+    "bottom": 809,
+    "rows": 20,
+    "cols": 10
+  },
+  "background_rgb": [
+    0,
+    0,
+    0
+  ],
+  "color_tolerance": 48,
+  "next_region": {
+    "left": 647,
+    "top": 273,
+    "right": 701,
+    "bottom": 315
+  }
+}
