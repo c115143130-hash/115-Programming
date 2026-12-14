@@ -1,200 +1,192 @@
-"""以全螢幕點選校正 10x20 棋盤、活動方塊生成區與空格背景色。"""
+"""用全域 F2 熱鍵取樣棋盤與 NEXT 座標，不建立 GUI 或切換視窗。"""
 
 from __future__ import annotations
 
+from collections import Counter
+import ctypes
 import json
 import os
-import queue
 import statistics
-import tkinter as tk
-import ctypes
+import time
 from ctypes import wintypes
 from pathlib import Path
 
 import pyautogui
-from pynput import keyboard, mouse
-from tetris_bot import focus_game_window
 
 
 OUTPUT = Path(__file__).with_name("config.json")
-STEPS = [
-    "點選 10x20 棋盤左上角（格線內緣）",
-    "點選 10x20 棋盤右下角（格線內緣）",
-    "點選目前落下方塊生成區左上角",
-    "點選目前落下方塊生成區右下角",
-    "點選棋盤中一個空格中心以校正背景 RGB（可按 Enter 略過）",
-]
+ROWS, COLS = 20, 10
+VK_F2 = 0x71
+VK_ESCAPE = 0x1B
+KEY_DOWN_MASK = 0x8000
+POLL_INTERVAL = 0.02
+STEPS = (
+    "10x20 棋盤左上角（格線內緣）",
+    "10x20 棋盤右下角（格線內緣）",
+    "右側 NEXT 區左上角",
+    "右側 NEXT 區右下角",
+)
 
 
-def sample_color(x: int, y: int) -> list[int]:
-    """以小區域中位數降低格線或截圖雜訊的影響。"""
-    image = pyautogui.screenshot(region=(max(0, x - 2), max(0, y - 2), 5, 5)).convert("RGB")
-    pixels = list(image.getdata())
-    return [int(statistics.median(pixel[channel] for pixel in pixels)) for channel in range(3)]
+class _CalibrationCancelled(Exception):
+    """Raised when the user cancels sampling with Esc."""
 
 
-def _show_overlay_without_activating(root: tk.Tk) -> None:
-    """Show the click overlay without taking keyboard focus from the game window."""
+def _get_user32():
+    """Load the Windows keyboard polling API without creating or focusing windows."""
     if os.name != "nt":
-        root.deiconify()
-        root.lift()
-        return
-
-    root.update_idletasks()
-    widget_hwnd = wintypes.HWND(root.winfo_id())
+        raise OSError("此背景熱鍵校正工具使用 Windows GetAsyncKeyState。")
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetAncestor.restype = wintypes.HWND
-    hwnd = user32.GetAncestor(widget_hwnd, 2) or widget_hwnd  # GA_ROOT
-    get_window_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
-    set_window_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
-    get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
-    get_window_long.restype = ctypes.c_ssize_t
-    set_window_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-    set_window_long.restype = ctypes.c_ssize_t
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.SetWindowPos.argtypes = [
-        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, wintypes.UINT,
-    ]
-    user32.SetWindowPos.restype = wintypes.BOOL
-
-    exstyle = get_window_long(hwnd, -20)  # GWL_EXSTYLE
-    exstyle |= 0x08000000 | 0x00000080  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-    set_window_long(hwnd, -20, exstyle)
-    # HWND_TOPMOST, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-    user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
-    user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
+    return user32
 
 
-def collect_points() -> list[tuple[int, int]]:
-    points: list[tuple[int, int]] = []
-    events: queue.Queue[tuple[str, object]] = queue.Queue()
-    root = tk.Tk()
-    root.withdraw()
-    root.overrideredirect(True)
-    root.attributes("-fullscreen", True)
-    root.attributes("-topmost", True)
-    root.attributes("-alpha", 0.28)
-    root.configure(bg="#18202a")
-    canvas = tk.Canvas(root, bg="#18202a", highlightthickness=0, cursor="crosshair")
-    canvas.pack(fill="both", expand=True)
-    label = tk.Label(
-        root, text="", font=("Microsoft JhengHei UI", 20, "bold"),
-        fg="white", bg="#18202a", padx=18, pady=12,
+def _key_is_down(user32, virtual_key: int) -> bool:
+    return bool(user32.GetAsyncKeyState(virtual_key) & KEY_DOWN_MASK)
+
+
+def _wait_for_point(user32, index: int, description: str) -> tuple[int, int]:
+    print(
+        f"[{index}/4] {description}：將滑鼠移到目標位置後按一次 F2；"
+        "放開後才能取下一點。按 Esc 取消。",
+        flush=True,
     )
-    label.place(relx=0.5, rely=0.08, anchor="n")
-    cancelled = False
-    finished = False
+    while True:
+        if _key_is_down(user32, VK_ESCAPE):
+            raise _CalibrationCancelled
+        if _key_is_down(user32, VK_F2):
+            position = pyautogui.position()
+            point = int(position.x), int(position.y)
+            print(f"已取樣第 {index}/4 點：XY = ({point[0]}, {point[1]})", flush=True)
+            try:
+                import winsound
 
-    def show_step() -> None:
-        if len(points) < len(STEPS):
-            hint = "點擊記錄座標；按 Esc 取消校正"
-            if len(points) == 4:
-                hint += "；按 Enter 使用棋盤左下格取樣背景色"
-            label.config(text=f"{STEPS[len(points)]}\n{hint}")
-        else:
-            label.config(text="校正點已完成，正在儲存…")
+                winsound.Beep(800, 120)
+            except (ImportError, RuntimeError, OSError):
+                pass
+            # Do not record the same held key repeatedly; wait for key-up first.
+            while _key_is_down(user32, VK_F2):
+                if _key_is_down(user32, VK_ESCAPE):
+                    raise _CalibrationCancelled
+                time.sleep(POLL_INTERVAL)
+            return point
+        time.sleep(POLL_INTERVAL)
 
-    def on_click(x: int, y: int, button: mouse.Button, pressed: bool) -> None:
-        if pressed and button == mouse.Button.left:
-            events.put(("click", (int(x), int(y))))
 
-    def on_press(key: keyboard.Key | keyboard.KeyCode) -> None:
-        if key in (keyboard.Key.esc, keyboard.Key.enter):
-            events.put(("key", key))
+def _median_rgb(image, x: int, y: int) -> tuple[int, int, int]:
+    patch = image.crop((max(0, x - 2), max(0, y - 2), x + 3, y + 3)).convert("RGB")
+    pixels = list(patch.getdata())
+    return tuple(
+        int(statistics.median(pixel[channel] for pixel in pixels))
+        for channel in range(3)
+    )
 
-    def poll_events() -> None:
-        nonlocal cancelled, finished
-        while not events.empty():
-            event_type, value = events.get()
-            if event_type == "key" and value == keyboard.Key.esc:
-                cancelled = True
-                finished = True
-                root.quit()
-                return
-            if event_type == "key" and value == keyboard.Key.enter and len(points) == 4:
-                finished = True
-                root.quit()
-                return
-            if event_type == "click":
-                points.append(value)  # type: ignore[arg-type]
-                if len(points) == 5:
-                    finished = True
-                    root.quit()
-                    return
-                show_step()
-        if not finished:
-            root.after(25, poll_events)
 
-    show_step()
-    _show_overlay_without_activating(root)
-    mouse_listener = mouse.Listener(on_click=on_click, suppress=True)
-    keyboard_listener = keyboard.Listener(on_press=on_press, suppress=True)
-    mouse_listener.start()
-    keyboard_listener.start()
-    root.after(25, poll_events)
+def _sample_background_rgb(board: dict) -> list[int]:
+    """Use the most common cell-center RGB in the board, normally the empty-cell color."""
+    image = pyautogui.screenshot().convert("RGB")
+    left, top, right, bottom = (board[key] for key in ("left", "top", "right", "bottom"))
+    cell_width = (right - left) / COLS
+    cell_height = (bottom - top) / ROWS
+    colors = Counter(
+        _median_rgb(
+            image,
+            round(left + (col + 0.5) * cell_width),
+            round(top + (row + 0.5) * cell_height),
+        )
+        for row in range(ROWS)
+        for col in range(COLS)
+    )
+    return list(colors.most_common(1)[0][0])
+
+
+def _read_existing_config() -> dict:
+    if not OUTPUT.exists():
+        return {}
     try:
-        root.mainloop()
-    finally:
-        mouse_listener.stop()
-        keyboard_listener.stop()
-        mouse_listener.join(timeout=1)
-        keyboard_listener.join(timeout=1)
-        root.destroy()
-    if cancelled:
-        raise KeyboardInterrupt("使用者取消校正")
-    return points
+        data = json.loads(OUTPUT.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def main() -> None:
-    pyautogui.FAILSAFE = True
-    print("請先將 play.tetris.com 開在可見的新遊戲畫面。")
-    print("校正時依序點選棋盤兩角、活動方塊生成區兩角；空格取樣可選填。")
-    if not focus_game_window():
-        print("無法聚焦遊戲視窗，取消校正以避免遊戲因失焦而暫停。")
+    """Poll F2 in the background and save four screen points to config.json."""
+    if os.name != "nt":
+        raise OSError("calibrate.py 的背景 F2 輪詢目前僅支援 Windows。")
+
+    print("背景座標校正：不會建立視窗，也不會切換或移動任何視窗。", flush=True)
+    print("請自行點回瀏覽器並按 RESUME，接著依序取樣棋盤與 NEXT 區四角。", flush=True)
+    user32 = _get_user32()
+    try:
+        points = [
+            _wait_for_point(user32, index, description)
+            for index, description in enumerate(STEPS, start=1)
+        ]
+    except _CalibrationCancelled:
+        print("已取消校正，沒有修改 config.json。", flush=True)
         return
-    points = collect_points()
-    if len(points) < 4:
-        raise ValueError("需要棋盤與活動方塊生成區的左上角、右下角共四個座標。")
 
-    (left, top), (right, bottom), (spawn_left, spawn_top), (spawn_right, spawn_bottom) = points[:4]
+    (left, top), (right, bottom), (next_left, next_top), (next_right, next_bottom) = points
     if right <= left or bottom <= top:
-        raise ValueError("棋盤右下角必須位於左上角的右下方，請重新校正。")
-    cell_width = (right - left) / 10
-    cell_height = (bottom - top) / 20
+        raise ValueError("棋盤右下角必須位於左上角的右下方。")
+    cell_width = (right - left) / COLS
+    cell_height = (bottom - top) / ROWS
     if abs(cell_width - cell_height) / max(cell_width, cell_height) > 0.18:
-        raise ValueError("棋盤寬高與 10x20 比例不符，請確認點在棋盤格線內緣。")
-    if spawn_right <= spawn_left or spawn_bottom <= spawn_top:
-        raise ValueError("活動方塊生成區右下角必須位於左上角的右下方。")
-    if not (left <= spawn_left < spawn_right <= right and top <= spawn_top < spawn_bottom <= bottom):
-        raise ValueError("活動方塊生成區必須位於棋盤範圍內，請重新校正。")
+        raise ValueError("棋盤寬高與 10x20 比例不符，請重新取樣格線內緣。")
+    if next_right <= next_left or next_bottom <= next_top:
+        raise ValueError("NEXT 區右下角必須位於左上角的右下方。")
 
-    if len(points) >= 5:
-        empty_x, empty_y = points[4]
-    else:
-        empty_x = round(left + cell_width * 0.5)
-        empty_y = round(bottom - cell_height * 0.5)
+    existing = _read_existing_config()
+    background_rgb = existing.get("background_rgb")
+    if not isinstance(background_rgb, list) or len(background_rgb) != 3:
+        background_rgb = _sample_background_rgb(
+            {"left": left, "top": top, "right": right, "bottom": bottom}
+        )
 
-    config = {
-        "board": {"left": left, "top": top, "right": right, "bottom": bottom, "rows": 20, "cols": 10},
-        "spawn_region": {"left": spawn_left, "top": spawn_top, "right": spawn_right, "bottom": spawn_bottom},
-        "background_rgb": sample_color(empty_x, empty_y),
-        "color_tolerance": 48,
-        "minimum_rgb_spread": 32,
-    }
+    config = existing
+    config.pop("spawn_region", None)
+    config.update(
+        {
+            "board": {
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+                "rows": ROWS,
+                "cols": COLS,
+            },
+            "next_region": {
+                "left": next_left,
+                "top": next_top,
+                "right": next_right,
+                "bottom": next_bottom,
+            },
+            "coordinates_xy": {
+                "board_top_left": {"x": left, "y": top},
+                "board_bottom_right": {"x": right, "y": bottom},
+                "next_top_left": {"x": next_left, "y": next_top},
+                "next_bottom_right": {"x": next_right, "y": next_bottom},
+            },
+            "background_rgb": background_rgb,
+        }
+    )
+    config.setdefault("color_tolerance", 48)
+    config.setdefault("minimum_rgb_spread", 32)
 
     OUTPUT.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"校正完成：{OUTPUT}")
-    print(f"棋盤：({left}, {top}) 到 ({right}, {bottom})；空格背景 RGB：{config['background_rgb']}")
-    print(f"活動方塊生成區：({spawn_left}, {spawn_top}) 到 ({spawn_right}, {spawn_bottom})")
-    if len(points) == 4:
-        print("背景色取自棋盤左下格；若該格不是空格，請重新校正並點選一個空格中心。")
+    print("校正完成，已寫入：", OUTPUT, flush=True)
+    for name, point in zip(
+        ("board_top_left", "board_bottom_right", "next_top_left", "next_bottom_right"),
+        points,
+    ):
+        print(f"{name}_xy = ({point[0]}, {point[1]})", flush=True)
+    print("背景 RGB：", config["background_rgb"], flush=True)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (KeyboardInterrupt, pyautogui.FailSafeException):
-        print("已取消校正。")
+    except KeyboardInterrupt:
+        print("已取消校正。", flush=True)
