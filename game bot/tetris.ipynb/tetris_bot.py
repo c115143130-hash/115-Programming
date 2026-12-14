@@ -18,12 +18,32 @@ from pynput import keyboard
 ROWS, COLS = 20, 10
 GAME_SECONDS = 120.0
 START_DELAY = 5
-KEY_DELAY = 0.055
-SETTLE_DELAY = 0.42
-LINE_CLEAR_EXTRA_DELAY = 0.45
+KEY_DELAY = 0.02
+ROTATION_KEY_DELAY = 0.04
+ROTATION_RENDER_DELAY = 0.045
+ROTATION_CONFIRM_RETRIES = 3
+ROTATION_RETRY_INTERVAL = 0.04
+HARD_DROP_HOLD = 0.03
+DROP_WAIT_NO_CLEAR = 0.15
+DROP_WAIT_CLEAR = 0.5
+DROP_CONFIRM_INTERVAL = 0.02
+DROP_REPRESS_INTERVAL = 0.4
 PIECE_DETECT_RETRY_SECONDS = 2.7
-PIECE_DETECT_RETRY_INTERVAL = 0.08
+PIECE_DETECT_RETRY_INTERVAL = 0.02
+LOOKAHEAD_DISCOUNT = 0.78
+DANGER_HEIGHT = 5
+ENABLE_NEXT_LOOKAHEAD = False
+VERBOSE_LOG = False
 CONFIG_PATH = Path(__file__).with_name("config.json")
+NEXT_COLORS: dict[str, tuple[int, int, int]] = {
+    "I": (0, 221, 242),
+    "J": (0, 106, 254),
+    "L": (254, 127, 0),
+    "O": (255, 233, 2),
+    "S": (8, 216, 10),
+    "T": (171, 46, 204),
+    "Z": (228, 33, 11),
+}
 SHAPES: dict[str, list[list[int]]] = {
     "I": [[1, 1, 1, 1]],
     "O": [[1, 1], [1, 1]],
@@ -34,6 +54,10 @@ SHAPES: dict[str, list[list[int]]] = {
     "L": [[0, 0, 1], [1, 1, 1]],
 }
 STOP_REQUESTED = False
+
+pyautogui.PAUSE = 0.04
+pyautogui.MINIMUM_DURATION = 0
+pyautogui.MINIMUM_SLEEP = 0
 
 
 def rotations(shape: list[list[int]]) -> list[list[list[int]]]:
@@ -81,44 +105,195 @@ def place_and_clear(
     return [[0] * len(board[0]) for _ in range(cleared)] + remaining, cleared
 
 
-def count_holes(board: list[list[int]]) -> int:
-    """Count empty cells with at least one occupied cell above in the same column."""
-    holes = 0
-    for col in range(len(board[0])):
-        covered = False
-        for row in range(len(board)):
-            if board[row][col]:
-                covered = True
-            elif covered:
-                holes += 1
-    return holes
+LINE_CLEAR_REWARDS = {0: 0.0, 1: 100.0, 2: 360.0, 3: 700.0, 4: 1150.0}
+EL_TETRIS_WEIGHTS = {
+    "landing_height": -4.5,
+    "aggregate_height": -1.8,
+    "holes": -120.0,
+    "blockades": -18.0,
+    "bumpiness": -2.5,
+    "row_transitions": -1.4,
+    "column_transitions": -2.4,
+    "well_sums": -1.2,
+}
 
 
-def board_metrics(board: list[list[int]]) -> tuple[int, int]:
+def board_profile(
+    board: list[list[int]],
+) -> tuple[list[int], int, int, int, int, int, int, int, int]:
+    """Return height, hole, transition, blockade, and well features for El-Tetris."""
     heights = []
+    holes = 0
+    blockades = 0
     for col in range(len(board[0])):
         first = next((row for row, line in enumerate(board) if line[col]), len(board))
         heights.append(len(board) - first)
-    return sum(heights), sum(abs(heights[i] - heights[i - 1]) for i in range(1, len(heights)))
+        blocks_above = 0
+        for row in range(len(board)):
+            if board[row][col]:
+                blocks_above += 1
+            elif blocks_above:
+                holes += 1
+                blockades += blocks_above
+    total_height = sum(heights)
+    bumpiness = sum(abs(heights[i] - heights[i - 1]) for i in range(1, len(heights)))
+    row_transitions = 0
+    for line in board:
+        previous = 1  # The left wall is occupied.
+        for cell in line:
+            if cell != previous:
+                row_transitions += 1
+            previous = cell
+        if not previous:
+            row_transitions += 1  # The right wall is occupied.
+
+    column_transitions = 0
+    for col in range(len(board[0])):
+        previous = 1  # The ceiling is treated as occupied.
+        for row in range(len(board)):
+            cell = board[row][col]
+            if cell != previous:
+                column_transitions += 1
+            previous = cell
+        if not previous:
+            column_transitions += 1  # The floor is occupied.
+
+    well_sums = 0
+    for col in range(len(board[0])):
+        well_depth = 0
+        for row in range(len(board)):
+            wall_or_left = col == 0 or bool(board[row][col - 1])
+            wall_or_right = col == len(board[0]) - 1 or bool(board[row][col + 1])
+            if not board[row][col] and wall_or_left and wall_or_right:
+                well_depth += 1
+                well_sums += well_depth
+            else:
+                well_depth = 0
+
+    return (
+        heights,
+        total_height,
+        bumpiness,
+        holes,
+        blockades,
+        max(heights, default=0),
+        row_transitions,
+        column_transitions,
+        well_sums,
+    )
 
 
-def choose_move(
+def count_holes(board: list[list[int]]) -> int:
+    return board_profile(board)[3]
+
+
+def count_blockades(board: list[list[int]]) -> int:
+    return board_profile(board)[4]
+
+
+def board_metrics(board: list[list[int]]) -> tuple[int, int]:
+    """Keep the original public aggregate-height/bumpiness helper interface."""
+    _, total_height, bumpiness, _, _, _, _, _, _ = board_profile(board)
+    return total_height, bumpiness
+
+
+def evaluate_board(
+    board: list[list[int]],
+    cleared: int = 0,
+    previous_max_height: int | None = None,
+    landing_height: float = 0.0,
+) -> float:
+    """El-Tetris-style score: clear rows, keep low and flat, reject holes."""
+    (
+        _,
+        aggregate,
+        bumpiness,
+        holes,
+        blockades,
+        max_height,
+        row_transitions,
+        column_transitions,
+        well_sums,
+    ) = board_profile(board)
+    risk_height = max(max_height, previous_max_height or 0)
+    danger = max(0, risk_height - DANGER_HEIGHT)
+    height_overflow = max(0, max_height - DANGER_HEIGHT)
+
+    clear_reward = LINE_CLEAR_REWARDS.get(cleared, 0.0)
+    clear_reward *= 1.0 + min(1.5, 0.12 * danger)
+
+    # Above the preferred five-row stack, reinforce line clears and lower landings.
+    previous_height = previous_max_height if previous_max_height is not None else max_height
+    height_reduction = max(0, previous_height - max_height)
+    return (
+        clear_reward
+        + height_reduction * (6.0 + 2.0 * danger)
+        + EL_TETRIS_WEIGHTS["landing_height"] * landing_height
+        + EL_TETRIS_WEIGHTS["aggregate_height"] * aggregate
+        + EL_TETRIS_WEIGHTS["holes"] * holes * (1.0 + 0.12 * danger)
+        + EL_TETRIS_WEIGHTS["blockades"] * blockades * (1.0 + 0.12 * danger)
+        + EL_TETRIS_WEIGHTS["bumpiness"] * bumpiness
+        + EL_TETRIS_WEIGHTS["row_transitions"] * row_transitions
+        + EL_TETRIS_WEIGHTS["column_transitions"] * column_transitions
+        + EL_TETRIS_WEIGHTS["well_sums"] * well_sums
+        - 18.0 * height_overflow**2
+    )
+
+
+def _enumerate_moves(
     board: list[list[int]], piece: str
-) -> tuple[tuple[int, int, int, int], int, int, int, list[list[int]], int] | None:
-    """Search all distinct rotations and legal columns using weighted heuristics."""
-    best = None
+) -> list[tuple[int, int, int, list[list[int]], int]]:
+    moves = []
     for turns, shape in enumerate(rotations(SHAPES[piece])):
         for col in range(len(board[0]) - len(shape[0]) + 1):
             row = drop_row(board, shape, col)
             if row is None:
                 continue
             after, cleared = place_and_clear(board, shape, row, col)
-            total_height, bumpiness = board_metrics(after)
-            # Lexicographic priorities ensure line clears always outrank secondary metrics.
-            score = (cleared, -count_holes(after), -total_height, -bumpiness)
-            candidate = (score, turns, col, row, after, cleared)
-            if best is None or candidate[0] > best[0]:
-                best = candidate
+            moves.append((turns, col, row, after, cleared))
+    return moves
+
+
+def choose_move(
+    board: list[list[int]], piece: str, next_piece: str | None = None
+) -> tuple[tuple[float, int, int, int, int], int, int, int, list[list[int]], int] | None:
+    """Pick a stable 1-step placement; NEXT lookahead is opt-in and disabled by default."""
+    moves = _enumerate_moves(board, piece)
+    if not moves:
+        return None
+
+    orientations = rotations(SHAPES[piece])
+    previous_max_height = board_profile(board)[5]
+    best = None
+    best_value = float("-inf")
+    for turns, col, row, after, cleared in moves:
+        after_metrics = board_profile(after)
+        after_max_height = after_metrics[5]
+        landing_height = ROWS - (row + len(orientations[turns]) / 2.0)
+        value = evaluate_board(after, cleared, previous_max_height, landing_height)
+        if ENABLE_NEXT_LOOKAHEAD and next_piece in SHAPES:
+            next_moves = _enumerate_moves(after, next_piece)
+            if next_moves:
+                next_orientations = rotations(SHAPES[next_piece])
+                future_value = max(
+                    evaluate_board(
+                        next_after,
+                        next_cleared,
+                        after_max_height,
+                        ROWS - (next_row + len(next_orientations[next_turns]) / 2.0),
+                    )
+                    for next_turns, _, next_row, next_after, next_cleared in next_moves
+                )
+                value += LOOKAHEAD_DISCOUNT * future_value
+            else:
+                # Penalize placements that leave no legal placement for the previewed piece.
+                value -= 2500.0 + 100.0 * after_max_height
+
+        _, aggregate, bumpiness, holes, _, max_height, _, _, _ = after_metrics
+        diagnostic_score = (round(value, 2), -holes, -aggregate, -bumpiness, -max_height)
+        if value > best_value:
+            best_value = value
+            best = (diagnostic_score, turns, col, row, after, cleared)
     return best
 
 
@@ -136,8 +311,30 @@ def _read_config() -> dict:
     return config
 
 
-def read_board(image: Image.Image, config: dict) -> list[list[int]]:
-    """Sample each grid-cell center and classify pixels against calibrated empty RGB."""
+def capture_game_region(
+    config: dict, include_next: bool | None = None
+) -> tuple[Image.Image, tuple[int, int]]:
+    """Capture only the bounding rectangle containing the board and optional NEXT area."""
+    regions = [config["board"]]
+    if include_next is None:
+        include_next = ENABLE_NEXT_LOOKAHEAD
+    next_region = config.get("next_region")
+    if include_next and next_region and all(
+        key in next_region for key in ("left", "top", "right", "bottom")
+    ):
+        regions.append(next_region)
+    left = min(int(region["left"]) for region in regions)
+    top = min(int(region["top"]) for region in regions)
+    right = max(int(region["right"]) for region in regions)
+    bottom = max(int(region["bottom"]) for region in regions)
+    image = pyautogui.screenshot(region=(left, top, right - left, bottom - top))
+    return image, (left, top)
+
+
+def read_board(
+    image: Image.Image, config: dict, origin: tuple[int, int] = (0, 0)
+) -> list[list[int]]:
+    """Sample cell centers from a full-screen image or a cropped game-region image."""
     region = config["board"]
     rgb_image = np.asarray(image.convert("RGB"), dtype=np.int16)
     background = np.asarray(config["background_rgb"], dtype=np.int16)
@@ -149,7 +346,7 @@ def read_board(image: Image.Image, config: dict) -> list[list[int]]:
         for col in range(COLS):
             cx = region["left"] + (col + 0.5) * (region["right"] - region["left"]) / COLS
             cy = region["top"] + (row + 0.5) * (region["bottom"] - region["top"]) / ROWS
-            x, y = int(round(cx)), int(round(cy))
+            x, y = int(round(cx - origin[0])), int(round(cy - origin[1]))
             patch = rgb_image[max(0, y - 2):y + 3, max(0, x - 2):x + 3]
             if patch.size == 0:
                 raise ValueError("棋盤座標超出截圖範圍，請重新校正。")
@@ -162,6 +359,43 @@ def read_board(image: Image.Image, config: dict) -> list[list[int]]:
             line.append(int(is_colored_block))
         board.append(line)
     return board
+
+
+def read_next_piece(
+    image: Image.Image,
+    config: dict,
+    origin: tuple[int, int] = (0, 0),
+    chroma_distance: float = 0.30,
+) -> str | None:
+    """Identify NEXT by normalized RGB chroma, tolerant of dark preview rendering."""
+    region = config.get("next_region")
+    if not region:
+        return None
+    rgb_image = np.asarray(image.convert("RGB"), dtype=np.int16)
+    left = max(0, int(region["left"] - origin[0]))
+    top = max(0, int(region["top"] - origin[1]))
+    right = min(rgb_image.shape[1], int(region["right"] - origin[0]))
+    bottom = min(rgb_image.shape[0], int(region["bottom"] - origin[1]))
+    if right <= left or bottom <= top:
+        return None
+    pixels = rgb_image[top:bottom, left:right].reshape(-1, 3).astype(np.float32)
+    brightness = np.max(pixels, axis=1)
+    spread = brightness - np.min(pixels, axis=1)
+    valid_pixels = (brightness >= 28) & (spread >= brightness * 0.20)
+    chroma = pixels / np.maximum(brightness[:, None], 1.0)
+    votes = {}
+    for name, target in NEXT_COLORS.items():
+        target_rgb = np.asarray(target, dtype=np.float32)
+        target_chroma = target_rgb / np.max(target_rgb)
+        delta = chroma - target_chroma
+        distance_squared = np.sum(delta * delta, axis=1)
+        votes[name] = int(
+            np.count_nonzero(valid_pixels & (distance_squared <= chroma_distance**2))
+        )
+    ordered = sorted(votes.items(), key=lambda item: item[1], reverse=True)
+    if ordered[0][1] < 24 or ordered[0][1] < ordered[1][1] * 1.25:
+        return None
+    return ordered[0][0]
 
 
 def identify_piece(actual: list[list[int]], settled: list[list[int]]) -> tuple[str, int, int] | None:
@@ -283,27 +517,92 @@ def detect_piece_with_retry(
     config: dict,
     timeout: float = PIECE_DETECT_RETRY_SECONDS,
     interval: float = PIECE_DETECT_RETRY_INTERVAL,
-) -> tuple[tuple[str, int, int] | None, list[list[int]] | None, float]:
-    """Retry screenshots and return the detected piece plus reconciled settled board."""
+) -> tuple[
+    tuple[str, int, int] | None,
+    list[list[int]] | None,
+    Image.Image | None,
+    tuple[int, int],
+    float,
+]:
+    """Poll cropped screenshots until a piece appears; return its frame for NEXT parsing."""
     started = time.monotonic()
-    announced_retry = False
+    last_image = None
+    origin = (0, 0)
     while not STOP_REQUESTED:
-        actual = read_board(pyautogui.screenshot(), config)
+        last_image, origin = capture_game_region(config)
+        actual = read_board(last_image, config, origin)
         detected, corrected_board = _reconcile_actual_board(actual, settled, config)
         elapsed = time.monotonic() - started
         if detected is not None:
-            return detected, corrected_board, elapsed
+            return detected, corrected_board, last_image, origin, elapsed
         remaining = timeout - elapsed
         if remaining <= 0:
-            return None, None, elapsed
-        if not announced_retry:
-            print(
-                f"暫時辨識不到活動方塊，每 {interval:.2f} 秒重試，最多等待 {timeout:.1f} 秒…",
-                flush=True,
-            )
-            announced_retry = True
+            return None, None, last_image, origin, elapsed
         time.sleep(min(interval, remaining))
-    return None, None, time.monotonic() - started
+    return None, None, last_image, origin, time.monotonic() - started
+
+
+def _grounded_board_from_actual(actual: list[list[int]]) -> list[list[int]]:
+    occupied = {
+        (row, col)
+        for row in range(ROWS)
+        for col in range(COLS)
+        if actual[row][col]
+    }
+    return _board_from_cells(_bottom_connected_cells(occupied))
+
+
+def _press_hard_drop() -> None:
+    """Hold Space long enough for the browser to register one reliable hard drop."""
+    pyautogui.keyDown("space")
+    time.sleep(HARD_DROP_HOLD)
+    pyautogui.keyUp("space")
+
+
+def wait_for_drop_transition(
+    previous_board: list[list[int]],
+    predicted_board: list[list[int]],
+    config: dict,
+    cleared: int,
+    deadline: float,
+) -> tuple[bool, list[list[int]]]:
+    """Do not detect another piece until the dropped piece joins the grounded board.
+
+    A missing transition causes a guarded Space retry while the old airborne piece
+    is still detectable. If no airborne piece appears for the normal detection
+    timeout, the caller can treat it as Game Over.
+    """
+    initial_wait = DROP_WAIT_CLEAR if cleared > 0 else DROP_WAIT_NO_CLEAR
+    time.sleep(min(initial_wait, max(0.0, deadline - time.monotonic())))
+    no_airborne_since = None
+    last_drop_retry = time.monotonic()
+    latest_grounded = previous_board
+
+    while not STOP_REQUESTED and time.monotonic() < deadline:
+        image, origin = capture_game_region(config)
+        actual = read_board(image, config, origin)
+        latest_grounded = _grounded_board_from_actual(actual)
+        if latest_grounded == predicted_board or latest_grounded != previous_board:
+            return True, latest_grounded
+
+        now = time.monotonic()
+        active = identify_spawn_piece(actual, previous_board, config)
+        if active is None:
+            if no_airborne_since is None:
+                no_airborne_since = now
+            elif now - no_airborne_since >= PIECE_DETECT_RETRY_SECONDS:
+                return False, latest_grounded
+        else:
+            no_airborne_since = None
+            if now - last_drop_retry >= DROP_REPRESS_INTERVAL:
+                if VERBOSE_LOG:
+                    print("Hard Drop 尚未落地確認，重送 Space。", flush=True)
+                _press_hard_drop()
+                last_drop_retry = time.monotonic()
+
+        time.sleep(min(DROP_CONFIRM_INTERVAL, max(0.0, deadline - time.monotonic())))
+
+    return False, latest_grounded
 
 
 def show_board(board: list[list[int]]) -> None:
@@ -319,6 +618,16 @@ def _on_key_press(key) -> None:
         STOP_REQUESTED = True
 
 
+def _is_tetris_browser_window(title: str, window_class: str) -> bool:
+    """Reject VS Code/Electron notebook windows and accept browser game windows."""
+    if window_class not in {"Chrome_WidgetWin_1", "MozillaWindowClass", "IEFrame"}:
+        return False
+    normalized_title = title.casefold()
+    if "visual studio code" in normalized_title or "tetris.ipynb" in normalized_title:
+        return False
+    return "play the official tetris" in normalized_title or "play.tetris.com" in normalized_title or "tetris" in normalized_title
+
+
 def _find_game_window() -> tuple[int | None, str | None]:
     """Find a visible browser window whose title identifies the Tetris game."""
     if os.name != "nt":
@@ -327,7 +636,7 @@ def _find_game_window() -> tuple[int | None, str | None]:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     browser_classes = {"Chrome_WidgetWin_1", "MozillaWindowClass", "IEFrame"}
     title_hint = os.environ.get("TETRIS_WINDOW_TITLE", "").strip().casefold()
-    candidates: list[tuple[int, str]] = []
+    candidates: list[tuple[int, int, str]] = []
 
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
@@ -355,20 +664,27 @@ def _find_game_window() -> tuple[int | None, str | None]:
         title = title_buffer.value.strip()
         window_class = class_buffer.value
         normalized_title = title.casefold()
-        title_matches = title_hint in normalized_title if title_hint else (
-            "tetris" in normalized_title or "play.tetris.com" in normalized_title
-        )
-        if window_class in browser_classes and title_matches:
-            candidates.append((int(hwnd), title))
+        if title_hint:
+            title_matches = title_hint in normalized_title
+            is_editor = "visual studio code" in normalized_title or "tetris.ipynb" in normalized_title
+            title_matches = title_matches and not is_editor and window_class in browser_classes
+        else:
+            title_matches = _is_tetris_browser_window(title, window_class)
+        if title_matches:
+            priority = 0 if "play the official tetris" in normalized_title else 1
+            candidates.append((priority, int(hwnd), title))
         return True
 
     callback = enum_windows_proc(visit)
     user32.EnumWindows(callback, 0)
-    return candidates[0] if candidates else (None, None)
+    if not candidates:
+        return None, None
+    _, hwnd, title = min(candidates, key=lambda candidate: candidate[0])
+    return hwnd, title
 
 
-def focus_game_window() -> bool:
-    """Bring the browser game to the foreground before taking screenshots or sending keys."""
+def focus_game_window(config: dict | None = None) -> bool:
+    """Focus the game without changing a visible window's position or size."""
     if os.name != "nt":
         print("自動切換視窗目前只支援 Windows；請先手動聚焦遊戲視窗。", flush=True)
         return False
@@ -383,6 +699,8 @@ def focus_game_window() -> bool:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
     user32.GetForegroundWindow.restype = wintypes.HWND
@@ -393,7 +711,9 @@ def focus_game_window() -> bool:
         foreground = user32.GetForegroundWindow()
         return bool(foreground and user32.GetAncestor(foreground, 2) == hwnd)  # GA_ROOT
 
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE：若瀏覽器最小化則還原。
+    # Restore only a genuinely minimized browser; never restore a normal window.
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
     user32.SetForegroundWindow(hwnd)
     for _ in range(20):
         if is_game_foreground():
@@ -401,18 +721,31 @@ def focus_game_window() -> bool:
             return True
         time.sleep(0.05)
 
-    # Windows may reject SetForegroundWindow for a notebook kernel. In the usual
-    # VS Code workflow the browser is the previous foreground app, so try Alt+Tab
-    # once and verify before allowing any game keys.
-    pyautogui.hotkey("alt", "tab")
-    for _ in range(20):
-        if is_game_foreground():
-            print(f"已透過 Alt+Tab 切回遊戲視窗：{title}", flush=True)
-            return True
-        time.sleep(0.05)
+    # If Windows blocks foreground activation, click a safe point inside the
+    # calibrated board. This focuses the existing browser window without resizing it.
+    if config is not None:
+        board = config["board"]
+        center_x = round((board["left"] + board["right"]) / 2)
+        center_y = round((board["top"] + board["bottom"]) / 2)
+        pyautogui.click(center_x, center_y)
+        for _ in range(20):
+            if is_game_foreground():
+                print(f"已點擊棋盤並取得遊戲焦點：{title}", flush=True)
+                return True
+            time.sleep(0.05)
 
     print(f"無法取得遊戲視窗焦點：{title}。請先手動切回遊戲，再重新執行。", flush=True)
     return False
+
+
+def _estimate_rotated_left_col(piece: str, turns: int, col: int, target_turns: int) -> int:
+    """Estimate the bounding-box shift around the piece center if pixels lag."""
+    orientations = rotations(SHAPES[piece])
+    old_width = len(orientations[turns][0])
+    new_width = len(orientations[target_turns][0])
+    shift = (old_width - new_width) / 2.0
+    rounded_shift = int(shift + 0.5) if shift >= 0 else int(shift - 0.5)
+    return col + rounded_shift
 
 
 def _send_move(
@@ -435,15 +768,33 @@ def _send_move(
         if time.monotonic() >= deadline or STOP_REQUESTED:
             return False
         pyautogui.press("up")
-        time.sleep(KEY_DELAY)
+        time.sleep(ROTATION_KEY_DELAY)
     if time.monotonic() >= deadline or STOP_REQUESTED:
         return False
-    # Rotation pivots and wall kicks can shift a piece horizontally; re-detect before moving.
-    rotated = identify_spawn_piece(read_board(pyautogui.screenshot(), config), board, config)
-    if rotated is None or rotated[0] != piece or rotated[1] != target_turns:
-        print("旋轉後無法確認方塊方向，停止本局以避免錯誤落子。", flush=True)
-        return False
-    current_col = rotated[2]
+    rotated = None
+    confirmed = delta_turns == 0
+    if delta_turns:
+        # Allow the browser to render the final turn, then retry a few cropped captures.
+        time.sleep(ROTATION_RENDER_DELAY)
+        for attempt in range(ROTATION_CONFIRM_RETRIES):
+            image, origin = capture_game_region(config)
+            observed = identify_spawn_piece(read_board(image, config, origin), board, config)
+            if observed is not None and observed[0] == piece:
+                rotated = observed
+                if observed[1] == target_turns:
+                    confirmed = True
+                    break
+            if attempt + 1 < ROTATION_CONFIRM_RETRIES:
+                time.sleep(ROTATION_RETRY_INTERVAL)
+
+    if not confirmed and VERBOSE_LOG:
+        print("旋轉方向未能確認，仍以目前位置估算並繼續移動/Hard Drop。", flush=True)
+    if rotated is not None and rotated[0] == piece:
+        # Even if the expected orientation was not visible, use the observed column.
+        current_col = rotated[2]
+    elif delta_turns:
+        current_col = _estimate_rotated_left_col(piece, turns, current_col, target_turns)
+
     # Align using the re-detected leftmost column after rotation.
     distance = target_col - current_col
     for _ in range(abs(distance)):
@@ -453,7 +804,7 @@ def _send_move(
         time.sleep(KEY_DELAY)
     if time.monotonic() >= deadline or STOP_REQUESTED:
         return False
-    pyautogui.press("space")
+    _press_hard_drop()
     return True
 
 
@@ -471,7 +822,7 @@ def play() -> None:
     pyautogui.FAILSAFE = True
     STOP_REQUESTED = False
     config = _read_config()
-    if not focus_game_window():
+    if not focus_game_window(config):
         return
     listener = keyboard.Listener(on_press=_on_key_press)
     listener.start()
@@ -489,7 +840,7 @@ def play() -> None:
                 PIECE_DETECT_RETRY_SECONDS,
                 max(0.0, deadline - time.monotonic()),
             )
-            detected, observed_board, detect_wait = detect_piece_with_retry(
+            detected, observed_board, image, origin, detect_wait = detect_piece_with_retry(
                 board, config, timeout=detect_timeout
             )
             elapsed = min(time.monotonic() - started, GAME_SECONDS)
@@ -505,24 +856,37 @@ def play() -> None:
 
             if observed_board is not None:
                 if observed_board != board:
-                    print("偵測到盤面不同步，已依實際截圖重建落地盤面並重新同步。", flush=True)
+                    if VERBOSE_LOG:
+                        print("盤面不同步，已由實際截圖重新同步。", flush=True)
                 board = observed_board
 
             piece, orientation, current_col = detected
-            move = choose_move(board, piece)
+            next_piece = (
+                read_next_piece(image, config, origin)
+                if ENABLE_NEXT_LOOKAHEAD and image is not None
+                else None
+            )
+            move = choose_move(board, piece, next_piece)
             if move is None:
-                print(f"經過 {elapsed:6.1f}s | 剩餘 {remaining:5.1f}s | 無合法放置位置，停止。", flush=True)
+                print("無合法放置位置，停止。", flush=True)
                 break
             score, target_turns, target_col, row, predicted, cleared = move
-            decision = f"{piece} 旋轉 {target_turns} 次、移至第 {target_col} 欄、Hard Drop"
-            print(f"經過 {elapsed:6.1f}s | 剩餘 {remaining:5.1f}s | {decision} | 消行預估 {cleared} | 評分排序 {score}", flush=True)
+            print(
+                f"{piece} / 目標旋轉 {target_turns} 次、欄 {target_col} / 預估消行 {cleared}",
+                flush=True,
+            )
             if not _send_move(piece, board, config, orientation, current_col, target_turns, target_col, deadline):
                 break
-            board = predicted
-            settle_wait = SETTLE_DELAY + (LINE_CLEAR_EXTRA_DELAY if cleared > 0 else 0.0)
-            if cleared > 0:
-                print(f"已消行 {cleared} 列，額外等待 {LINE_CLEAR_EXTRA_DELAY:.2f} 秒完成動畫。", flush=True)
-            time.sleep(min(settle_wait, max(0.0, deadline - time.monotonic())))
+            landed, board = wait_for_drop_transition(
+                board, predicted, config, cleared, deadline
+            )
+            if not landed:
+                if STOP_REQUESTED:
+                    break
+                print("2.7 秒內沒有空中方塊且未確認落地，停止遊戲。", flush=True)
+                break
+            if board != predicted and VERBOSE_LOG:
+                print("落地盤面與預測不同，已同步至實際截圖。", flush=True)
 
         elapsed = min(time.monotonic() - locals().get("started", time.monotonic()), GAME_SECONDS)
         final_path = Path(__file__).with_name("final_screen.png")

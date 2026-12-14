@@ -1,0 +1,41 @@
+{
+  "board": {
+    "left": 331,
+    "top": 216,
+    "right": 626,
+    "bottom": 801,
+    "rows": 20,
+    "cols": 10
+  },
+  "background_rgb": [
+    0,
+    0,
+    0
+  ],
+  "color_tolerance": 48,
+  "next_region": {
+    "left": 645,
+    "top": 269,
+    "right": 709,
+    "bottom": 318
+  },
+  "coordinates_xy": {
+    "board_top_left": {
+      "x": 331,
+      "y": 216
+    },
+    "board_bottom_right": {
+      "x": 626,
+      "y": 801
+    },
+    "next_top_left": {
+      "x": 645,
+      "y": 269
+    },
+    "next_bottom_right": {
+      "x": 709,
+      "y": 318
+    }
+  },
+  "minimum_rgb_spread": 32
+}
